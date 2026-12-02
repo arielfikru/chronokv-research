@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+message: "If you use ChronoKV in your research, please cite it as below."
+title: "ChronoKV: Single-Pass Query-Fused Cross-Block Bridging over Sub-Byte Pre-RoPE KV Memory"
+type: software
+authors:
+  - family-names: "Fikru"
+    given-names: "Ariel"
+    email: "arielfikrua@gmail.com"
+    affiliation: "Independent Researcher"
+version: "1.0.0"
+date-released: "2026-12-02"
+license: MIT
+repository-code: "https://github.com/arielfikru/chronokv-research"
+url: "https://github.com/arielfikru/chronokv-research"
+keywords:
+  - kv-cache
+  - llm-serving
+  - pre-rope
+  - quantization
+  - flexattention
+  - rag

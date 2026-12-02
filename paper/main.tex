@@ -1,0 +1,413 @@
+\documentclass[10pt,twocolumn]{article}
+
+\usepackage[margin=0.72in,columnsep=0.25in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[colorlinks=true,linkcolor=blue!60!black,citecolor=blue!60!black,urlcolor=blue!60!black]{hyperref}
+
+\hypersetup{
+  pdftitle={ChronoKV: Single-Pass Query-Fused Cross-Block Bridging over Sub-Byte Pre-RoPE KV Memory},
+  pdfauthor={Ariel Fikru}
+}
+
+\setlength{\parskip}{3pt}
+\setlength{\parindent}{10pt}
+\emergencystretch=2em
+
+\newcommand{\chronokv}{\textsc{ChronoKV}}
+\newcommand{\bridgekv}{\textsc{Bridge-KV}}
+\newcommand{\cacheblend}{\textsc{CacheBlend}}
+\newcommand{\epic}{\textsc{EPIC}}
+\newcommand{\kivi}{\textsc{KIVI}}
+\newcommand{\flexattn}{\textsc{FlexAttention}}
+
+\title{\vspace{-1.2em}\textbf{\chronokv{}: Single-Pass Query-Fused Cross-Block Bridging\\over Sub-Byte Pre-RoPE KV Memory}\vspace{-0.4em}}
+
+\author{Ariel Fikru\\
+\small Independent Researcher\\
+\small \texttt{arielfikrua@gmail.com} \quad\textbar\quad \url{https://github.com/arielfikru/chronokv-research}}
+\date{}
+
+\begin{document}
+\sloppy
+\raggedbottom
+\maketitle
+
+\begin{abstract}
+Position-independent Pre-RoPE KV caching stores fixed-length document pages independently prior to applying rotary position embeddings (RoPE), enabling $O(1)$ mid-context updates, order-agnostic reuse across dynamic retrieval sets, and sub-byte host-RAM compression. However, independent page encoding induces cross-page attention loss and boundary pseudo-sink desynchronization, while existing selective recomputation systems either incur a dense Layer-0 full-context forward pass and BF16 host-RAM footprints (\cacheblend{}) or refresh only query-blind leading tokens (\epic{}). We present \chronokv{}, a training-free KV-cache serving architecture for frozen LLMs combining: (1)~\emph{Zero-Layer-0 Hybrid Neural-Lexical \bridgekv{}}, which exploits the point-wise independence of Layer-0 Pre-RoPE projections to eliminate dense Layer-0 memory recomputation and fuses selective cross-page bridging with query prefill in a single weight-read pass via zero-recompile \flexattn{} \texttt{BlockMask}s; and (2)~\emph{Zero-Copy Layer-Major \texttt{4K2V} Pinned Storage}, extending \kivi{} per-channel INT4 $\mathbf{K}_{\text{pre}}$ / per-token INT2 $\mathbf{V}$ quantization to Pre-RoPE pages ($4.49\times$ pinned host-RAM compression) with zero-copy strided views and fused unpack+RoPE backends. Across four frozen models (\texttt{Qwen3-1.7B/8B}, \texttt{Llama-3.2-3B}, \texttt{Llama-3.1-8B}) on NVIDIA L4, \chronokv{} achieves $7.82\times\text{--}11.57\times$ TTFT speedup over full prefill at 8K context (up to $8.18\times\text{--}12.02\times$ with whole-page non-pipelined assembly), $1.35\times\text{--}1.38\times$ (iso-5\%) and $1.20\times\text{--}1.23\times$ (iso-15\%) speedup over 6-stage pipelined BF16 \cacheblend{}, $6.29\times\text{--}9.46\times$ faster $O(1)$ mid-context updates over rectangular-causal prefix caching, \#1 rank among KV-reuse arms on \texttt{Qwen3-8B} 4K--8K LongBench ($0.3296$ F1, $p_{\text{Holm}}=0.0040$ vs.\ Static; $88.8\%$ recovery on \texttt{Llama-3.1-8B}), and $+25.0\text{--}31.3$~pp gains on zero-lexical-overlap Paraphrase QA on \texttt{Qwen3-8B} ($p_{\text{Holm}}\le 0.0018$). We also characterize key systems tradeoffs: whole-page \texttt{4K2V} outperforms 3-stage pipelining, in-place BF16 \texttt{torch.compile} beats our FP32-register Triton kernel by $11\%\text{--}17\%$, decode-bound Amdahl limits narrow $B=8$ throughput gains over \cacheblend{} to $1.07\times\text{--}1.11\times$, and 4-hop variable tracking degrades under single-hop retrieval.
+\end{abstract}
+
+% ============================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Retrieval-augmented generation (RAG) and agentic long-context serving repeatedly assemble dynamic subsets of documents from large corpora. Standard prefix caching engines~\citep{kwon2023vllm,zheng2024sglang} achieve zero-recomputation reuse only when token sequences share an identical prefix: modifying page $P_j$ in a $k$-page context invalidates all $k-j$ downstream pages, forcing an $O(k-j)$ suffix re-prefill, while reordering retrieved chunks breaks prefix hits altogether.
+
+\emph{Position-independent caching} (PIC)~\citep{gim2024promptcache,yao2025cacheblend,hu2025epic} breaks this prefix constraint by encoding each fixed-length page $P_i$ independently before concatenating their KV tensors at query time. Storing pages \emph{Pre-RoPE}---applying rotary embeddings~\citep{su2024roformer} dynamically upon assembly---further enables arbitrary page reordering and $O(1)$ single-page updates. Yet this \emph{Page-Independence Duality}~\citep{fikru2026lslckv} introduces three coupled systems bottlenecks on frozen LLMs:
+
+\begin{enumerate}
+    \item \textbf{Cross-Page Relational Blindness \& Boundary Pseudo-Sinks:} Independently encoded pages attend only to their local sink prefix, severing cross-page entity references and inducing spurious high-norm attention sinks on leading page tokens.
+    \item \textbf{Host-RAM Capacity \& PCIe Bottleneck:} Storing unquantized BF16 KV caches for 8K-token contexts consumes $0.9\text{--}1.15$~GiB per document, severely limiting pinned host-RAM capacity and saturating PCIe Gen4 transfers.
+    \item \textbf{Selection \& Attention Mask Overhead:} \cacheblend{}~\citep{yao2025cacheblend} selects high-drift tokens by executing a dense Layer-0 forward pass over all $T_{\text{mem}}$ memory tokens, whereas \epic{}~\citep{hu2025epic} avoids Layer-0 compute by refreshing only fixed leading page tokens---missing query-salient facts located deep inside pages. Meanwhile, sparse causal bridging over arbitrary token indices incurs an $O((M+T_q)(T_{\text{mem}}+T_q))$ dense 4D boolean mask overhead under standard SDPA.
+\end{enumerate}
+
+We design and evaluate \chronokv{}, a training-free Pre-RoPE KV memory system for frozen LLMs that resolves these bottlenecks through two tightly integrated components:
+\begin{itemize}
+    \item \textbf{Zero-Layer-0 Hybrid Neural-Lexical \bridgekv{}} (\S\ref{sec:bridge}): Eliminates dense Layer-0 memory recomputation by exploiting the point-wise independence of Layer-0 Pre-RoPE projections, scores candidate tokens via a unified additive salience objective combining Layer-0 $\mathbf{Q}\!\cdot\!\mathbf{K}$, cached 4-span BGE semantic keys, delimiter-bounded lexical-IDF clauses, calibrated boundary sink-resets, and $O(1)$ mutated-span priority, and fuses $[\text{Bridge}_M \mid \text{Query}_{T_q}]$ into a single weight-read pass using a zero-recompile \flexattn{}~\citep{dong2024flexattention} \texttt{BlockMask}.
+    \item \textbf{Zero-Copy Layer-Major \texttt{4K2V} Pinned Storage} (\S\ref{sec:storage}): Packs per-channel INT4 $\mathbf{K}_{\text{pre}}$ ($g_k=256$) and per-token INT2 $\mathbf{V}$ ($g_v=32$) into a single 2-byte-aligned layer-major pinned host blob ($4.49\times$ compression vs.\ BF16) with zero-copy strided scale/min views (\texttt{unflatten}) and fused unpack+RoPE execution.
+\end{itemize}
+
+\paragraph{Summary of Contributions (NVIDIA L4, Frozen Backbones).}
+We evaluate \chronokv{} across four frozen models (\texttt{Qwen3-1.7B}, \texttt{Llama-3.2-3B}, \texttt{Llama-3.1-8B}, \texttt{Qwen3-8B}):
+\begin{itemize}
+    \item \textbf{Cold-Pool E2E TTFT (\S\ref{sec:eval_scaling}):} At $k=32$ (8K tokens), \chronokv{} delivers $7.82\times\text{--}11.57\times$ TTFT speedup over full prefill ($8.18\times\text{--}12.02\times$ with whole-page non-pipelined \texttt{Br5-NP}) and $1.35\times\text{--}1.38\times$ (iso-5\%) / $1.20\times\text{--}1.23\times$ (iso-15\%) speedup over a 6-stage loading-recomputation pipelined BF16 \cacheblend{} baseline ($1.26\times\text{--}1.31\times$ and $1.16\times\text{--}1.17\times$ standalone including query BGE encoding; $1.43\times\text{--}1.44\times$ upstream with whole-page \texttt{Br5-NP}). Zero-copy \texttt{layer\_blobs} cut 8K assembly to $17.8\text{--}22.8$~ms.
+    \item \textbf{Multi-Doc QA \& Controlled Paraphrase Diagnostic (\S\ref{sec:eval_qa}):} On real 4K--8K LongBench ($N=150$/model), \texttt{Bridge-Dual-15\%} ranks \#1 among all 11 KV-reuse arms on \texttt{Qwen3-8B} ($0.3296$ F1, $69.6\%$ of Raw-Text's $0.4736$, $-14.4$~pp gap; $p_{\text{Holm}}=0.0040$ vs.\ Static) and leads all external baselines on \texttt{Llama-3.1-8B} ($0.4246$, $88.8\%$ of Raw-Text) at $1.18\times\text{--}1.19\times$ lower latency than symmetric pipelined \cacheblend{}. On a controlled 32-template zero-lexical-overlap Paraphrase QA diagnostic ($N=48$), neural bridging outperforms \epic{}, \texttt{Lexical-IDF}, and \cacheblend{} by $+25.0\text{--}31.3$~pp on \texttt{Qwen3-8B} ($p_{\text{Holm}}\le 0.0018$).
+    \item \textbf{$O(1)$ Updates \& Batched Serving (\S\ref{sec:eval_systems}):} Against a \flexattn{} rectangular-causal prefix cache, \chronokv{} achieves $6.29\times\text{--}9.46\times$ faster mean mid-context updates ($0.00$ stale hallucinations by construction of in-place page deletion; $0.80\text{--}1.00$ recall on 8B, $0.40$ on \texttt{1.7B}) and $2.98\times\text{--}3.84\times$ higher $B=8$ batched-decode throughput over Raw-Text at $k=32$.
+    \item \textbf{Empirical Tradeoffs and Negative Results (\S\ref{sec:eval_qknorm}, \S\ref{sec:limitations}):} Whole-page \texttt{Br-NP} beats 3-stage \texttt{Br-Pipe} ($0.0\%$ H2D hidden); per-$k$-warmed in-place BF16 \texttt{torch.compile} ($6.30\text{--}8.20$~ms) beats our FP32-register Triton kernel ($7.51\text{--}9.24$~ms, $0.83\times\text{--}0.89\times$); pairwise LongBench margins over \epic{}/\cacheblend{} do not reach Holm significance at $N=150$ ($p_{\text{Holm}}=1.0$); decode-bound Amdahl limits narrow $B=8$ throughput gains vs.\ \texttt{CB-BF16-Pipe} to $1.07\times\text{--}1.11\times$ at $k=32$ (and \texttt{CB-BF16-Pipe-5\%} edges out \texttt{Br-5\%} at $k=16$ on \texttt{Qwen3-1.7B}); and 4-hop variable tracking (\texttt{RULER vt}) degrades under single-hop retrieval.
+\end{itemize}
+
+% ============================================================================
+\section{Background and Related Work}
+\label{sec:related}
+
+\paragraph{Prefix Caching Engines.}
+vLLM~\citep{kwon2023vllm} and SGLang~\citep{zheng2024sglang} reuse KV blocks via paged memory and radix trees when prompts share exact prefixes. While optimal for static system prompts and multi-turn chat, prefix caches cannot reuse KV blocks across permuted RAG documents or mid-context edits without recomputing the entire invalidated suffix.
+
+\paragraph{Position-Independent Context Caching (PIC).}
+Prompt Cache~\citep{gim2024promptcache} introduced modular KV reuse with fixed positional slots. \cacheblend{}~\citep{yao2025cacheblend} demonstrated that selectively recomputing $15\%$ of tokens across layers restores cross-chunk attention, using Layer-1 value deviation (from a dense Layer-0 forward pass) to rank tokens and overlapping BF16 KV loading with recomputation. \epic{}~\citep{hu2025epic} showed that refreshing only leading chunk tokens eliminates Layer-0 overhead while neutralizing pseudo-sinks, but remains blind to query-relevant entities deep within a chunk. \chronokv{} combines zero-Layer-0 execution with query-guided hybrid neural-lexical selection over $4.49\times$ compressed Pre-RoPE host-RAM pages.
+
+\paragraph{KV Cache Quantization and Sparse Attention.}
+\kivi{}~\citep{liu2024kivi} established that keys exhibit channel-wise outliers while values exhibit token-wise variance, motivating per-channel $\mathbf{K}$ and per-token $\mathbf{V}$ quantization. Building on our prior diagnostic study of Pre-RoPE quantization geometry~\citep{fikru2026lslckv}, we extend \kivi{} to \emph{Pre-RoPE} independent pages and conduct an observational $2\times 2$ (\texttt{QK-Norm} $\times$ Scale) diagnostic showing sharp per-token INT4 collapse on \texttt{Qwen3-1.7B} ($+10.62$~PPL). For sparse causal attention over non-contiguous bridge indices, we leverage \flexattn{}~\citep{dong2024flexattention} with a persistent fixed-shape position buffer to eliminate Dynamo recompilation.
+
+% ============================================================================
+\section{\chronokv{} System Architecture}
+\label{sec:arch}
+
+\begin{figure*}[t]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+    node distance=0.55cm and 0.65cm,
+    box/.style={rectangle, rounded corners=3pt, draw=black!75, thick, minimum height=1.15cm, text width=3.1cm, align=center, font=\small},
+    store/.style={box, fill=blue!7},
+    gpu/.style={box, fill=green!7},
+    attn/.style={box, fill=orange!10},
+    arr/.style={-{Stealth[length=2.5mm]}, thick}
+]
+\node[store] (host) {\textbf{1. Pinned Host Store}\\Layer-major \texttt{4K2V} blobs\\($4.49\times$ vs.\ BF16)\\+ 4-span BGE keys};
+\node[gpu, right=of host] (h2d) {\textbf{2. Zero-Copy H2D}\\Single-DMA async stream\\Zero-copy \texttt{unflatten}\\Fused Unpack + RoPE};
+\node[gpu, right=of h2d] (sel) {\textbf{3. Zero-Layer-0 Select}\\Layer-0 $\mathbf{Q}\!\cdot\!\mathbf{K}$ + BGE 4-Span\\+ Lexical-IDF Clause\\+ Boundary + Mutated};
+\node[attn, right=of sel] (fuse) {\textbf{4. Single-Pass Fusion}\\$[\text{Bridge}_M \mid \text{Query}_{T_q}]$\\Zero-recompile \flexattn{}\\1$\times$ HBM weight read};
+
+\draw[arr] (host) -- node[above, font=\scriptsize] {PCIe Gen4} (h2d);
+\draw[arr] (h2d) -- node[above, font=\scriptsize] {$\mathbf{K}^{(0)}_{\text{rot}}$} (sel);
+\draw[arr] (sel) -- node[above, font=\scriptsize] {sorted $\mathcal{I}_M$} (fuse);
+\end{tikzpicture}
+}
+\caption{End-to-end \chronokv{} pipeline on frozen LLMs. Offline pages are stored Pre-RoPE in 2-byte-aligned layer-major \texttt{4K2V} pinned host blobs. At query time, pages stream over PCIe via zero-copy views, undergo fused unpack+RoPE, select $M$ bridge tokens without a dense Layer-0 memory pass, and execute $[\text{Bridge}_M \mid \text{Query}_{T_q}]$ in one \flexattn{} pass.}
+\label{fig:arch}
+\end{figure*}
+
+Figure~\ref{fig:arch} summarizes the end-to-end \chronokv{} execution flow. Each document chunk $P_i$ ($\le 256$ tokens, stripped of special EOS/PAD tokens and terminated with a clean \texttt{\textbackslash n\textbackslash n} separator) is encoded offline once as $[S \mid P_i]$, where $S$ is the architecture-native system sink prefix (preserving single-BOS framing symmetry across ChatML and Llama-3 templates).
+
+\subsection{Zero-Layer-0 Hybrid Neural-Lexical \bridgekv{}}
+\label{sec:bridge}
+
+\paragraph{Eliminating Dense Layer-0 Recomputation.}
+In standard decoder-only Transformers, Layer-0 Pre-RoPE keys and values $(\mathbf{K}^{(0)}_{\text{pre}}, \mathbf{V}^{(0)})$ are point-wise projections of token embeddings with zero cross-token attention dependence. Consequently, independent page encoding produces \emph{exact} Layer-0 Pre-RoPE KV representations; cross-page drift originates strictly at Layer $\ge 1$. Rather than executing a dense Layer-0 forward pass over all $T_{\text{mem}}$ tokens as in \cacheblend{}, \bridgekv{} projects only the $T_q$ query content tokens through Layer-0 and scores stitched candidate positions $t \in [p_1, T_{\text{mem}})$ across pages $P_1 \dots P_{k-1}$.
+
+\paragraph{Unified Additive Salience Selection.}
+Given an uncapped recomputation ratio $\rho \in (0,1)$ yielding budget $M = \max(M_{\min}, \lceil \rho T_{\text{mem}} \rceil)$, every candidate position $t$ receives a single additive score prior to one global $\mathrm{TopK}(M)$ selection (sorted ascending):
+\begin{equation}
+\small
+\begin{aligned}
+\mathrm{score}(t) =\;& z\!\left(\mathrm{Layer0\_QK}(t)\right) + w_{\text{bge}}\, z\!\left(\mathrm{BGE\_4Span}(s(t))\right) \\
+&+ \mathrm{Lexical\_IDF\_Clause}(t) + \mathrm{Boundary\_Ramp}(t) \\
+&+ \mathrm{Mutated\_Span}(t).
+\end{aligned}
+\label{eq:salience}
+\end{equation}
+Each term targets a distinct failure mode of independent caching:
+\begin{itemize}
+    \item \textbf{Neural Layer-0 $\mathbf{Q}\!\cdot\!\mathbf{K}$:} Max-pooled scaled dot-product logits between rotated Layer-0 query tokens and $\mathbf{K}^{(0)}_{p_1:T_{\text{mem}}}$, z-scored across candidate tokens.
+    \item \textbf{Cached BGE 4-Span Semantic Salience ($w_{\text{bge}}=0.85$):} Reuses four normalized quarter-page BGE embeddings~\citep{xiao2024bge} already indexed per page, computing cosine similarity against the query embedding (amortized when an upstream retriever encodes the query, or explicitly timed standalone) and z-scoring across all $4(k-1)$ spans.
+    \item \textbf{Proportional-Peak Lexical-IDF Clause Bridging:} Computes sharp-IDF weights $\mathrm{idf}^{2.5}$ for query tokens with frequency $1 \le f \le \max(4, \lfloor 0.04 N_{\text{cand}}\rfloor)$, smooths with a 7-token cluster window ($\mathrm{tok} + 0.65\cdot\mathrm{cluster}$), selects up to $\mathrm{clip}(\mathrm{round}(M/32), 3, 16)$ peaks separated by $\ge 16$ tokens, and expands each peak to $[-5, +22]$ clipped to sentence/newline delimiters and page boundaries using pre-cached CPU token lists (\texttt{full\_mem\_ids\_cpu}, avoiding full-sequence GPU$\to$CPU transfers).
+    \item \textbf{Calibrated Boundary Sink-Reset Ramp:} Adds $0.55\cdot\alpha\cdot\mathrm{linspace}(1.25, 0.85, b_{\text{len}})$ ($\alpha=1.50$) over $b_{\text{len}} = \mathrm{clip}(\mathrm{round}(0.15M/(k-1)), 2, 8)$ leading tokens per stitched page, neutralizing pseudo-sinks without starving query-salient passages at 8K context.
+    \item \textbf{$O(1)$ Mutated-Span Priority:} Local spans modified via \texttt{update\_page} receive $+2.20\cdot\alpha$ priority.
+\end{itemize}
+Equation~\eqref{eq:salience} cleanly supports six isolated ablation modes (\texttt{dual}, \texttt{boundary\_only} [\epic{}], \texttt{layer0\_qk\_only}, \texttt{semantic\_only}, \texttt{lexical\_idf\_only}, \texttt{query\_only}) plus unified single-pass \texttt{Static 4K2V} ($M=0$).
+
+\subsection{Zero-Recompile \flexattn{} Single-Pass Fusion}
+\label{sec:flex}
+
+\begin{algorithm}[t]
+\caption{Single-Pass Query-Fused \bridgekv{}}
+\label{alg:fused}
+\begin{algorithmic}[1]
+\Require Assembled KV $(\mathbf{K}_{\text{mem}}, \mathbf{V}_{\text{mem}})$, memory IDs $X_{\text{mem}}$, query IDs $X_q$, budget $M$
+\State $\mathcal{I}_M \gets \mathrm{Sort}(\mathrm{TopK}_M(\mathrm{score}(t)))$ via Eq.~\eqref{eq:salience}
+\State $X_{\text{cat}} \gets [X_{\text{mem}}[\mathcal{I}_M] \mid X_q]$, \quad $P_{\text{cat}} \gets [\mathcal{I}_M \mid T_{\text{mem}}\dots T_{\text{mem}}+T_q-1]$
+\State Copy $P_{\text{cat}}$ into persistent fixed-shape GPU buffer \texttt{\_FLEX\_POS\_BUF}
+\State Build \flexattn{} \texttt{BlockMask} with $\mathrm{mask\_mod}(q,k) = (k \le \texttt{\_FLEX\_POS\_BUF}[q])$
+\State $H \gets \mathrm{Embed}(X_{\text{cat}})$
+\For{$\ell = 0 \dots L-1$}
+    \State Project $(\mathbf{Q}_c, \mathbf{K}_c, \mathbf{V}_c)$ from $H$; apply QK-Norm (if present) and RoPE at $P_{\text{cat}}$
+    \State Scatter-overwrite $\mathbf{K}_{\text{mem}}[\ell, :, \mathcal{I}_M] \gets \mathbf{K}_c[:M]$, $\mathbf{V}_{\text{mem}}[\ell, :, \mathcal{I}_M] \gets \mathbf{V}_c[:M]$
+    \State $\mathbf{K}_{\text{all}} \gets [\mathbf{K}_{\text{mem}}[\ell] \mid \mathbf{K}_c[M:]]$, \quad $\mathbf{V}_{\text{all}} \gets [\mathbf{V}_{\text{mem}}[\ell] \mid \mathbf{V}_c[M:]]$
+    \State $O \gets \mathrm{FlexAttention}(\mathbf{Q}_c, \mathbf{K}_{\text{all}}, \mathbf{V}_{\text{all}}, \texttt{BlockMask})$
+    \State $H \gets \mathrm{FFN}_\ell(H + W_O O)$
+\EndFor
+\State \Return first token $\arg\max(\mathrm{LMHead}(\mathrm{Norm}(H[-1])))$ and updated cache
+\end{algorithmic}
+\end{algorithm}
+
+Algorithm~\ref{alg:fused} concatenates the $M$ sorted bridge tokens and $T_q$ query tokens into a single sequence of length $N_{\text{cat}} = M + T_q$ and enforces exact causal isolation ($\text{kv\_idx} \le P_{\text{cat}}[\text{q\_idx}]$). Because bridge tokens never attend to future memory positions or query tokens, and query tokens attend to all updated memory positions plus preceding query tokens, this single pass is mathematically equivalent to sequential 2-pass bridging + prefill ($< 10^{-4}$ max logit diff verified in CPU unit tests) while reading frozen LLM weights from HBM \textbf{exactly once}.
+
+To prevent PyTorch Dynamo recompilation across variable $(Q_{\text{len}}, KV_{\text{len}})$ shapes, our module-level \texttt{mask\_mod} reads a persistent fixed-shape GPU buffer \texttt{\_FLEX\_POS\_BUF} (length $16{,}384$) and guards dispatch on $128 \le N_{\text{cat}} \le 16{,}384$, $T_{\text{mem}}+T_q \ge 1024$, and non-\texttt{None} \texttt{block\_mask.full\_kv\_indices}. This guarantees zero Dynamo frame recompiles across both fixed and variable query lengths on all evaluated backbones.
+
+\subsection{Zero-Copy Layer-Major \texttt{4K2V} Storage \& Backends}
+\label{sec:storage}
+
+Extending \kivi{}~\citep{liu2024kivi} and our Pre-RoPE \texttt{4K2V} storage analysis~\citep{fikru2026lslckv} to layer-major pinned pages, each 256-token page quantizes $\mathbf{K}_{\text{pre}}$ per-channel to asymmetric \texttt{uint4} ($g_k=256$) and $\mathbf{V}$ per-token to asymmetric \texttt{uint2} ($g_v=32$) with FP16 $(\text{scale}, \text{min})$ metadata, achieving \textbf{$4.49\times$ pinned host-RAM compression} ($6.24\text{--}8.02$~MiB/page vs.\ $28.0\text{--}36.0$~MiB/page in BF16, inclusive of raw token IDs and 4-span BGE keys). All tensors are packed into a single 2-byte-aligned layer-major $[L, \text{layer\_stride}]$ pinned host buffer (\texttt{layer\_blobs}).
+
+Upon async H2D transfer on a dedicated CUDA stream (with \texttt{record\_stream} safety and immediate buffer release), scale and min views are carved via zero-copy \texttt{.view(torch.float16).unflatten(1, ...)} (eliminating $4\times$ per-page GPU \texttt{.contiguous()} copies; verified by storage-pointer equality). We implement and benchmark two fused unpack+dequant+RoPE backends:
+\begin{enumerate}
+    \item \textbf{In-Place Strided BF16 \texttt{torch.compile} (Recommended Default):} Writes directly into strided output slices inside the Inductor graph ($6.30\text{--}8.20$~ms $p50$ at $k=32$, $\max|\Delta|\le 0.01562$).
+    \item \textbf{2D Register-Tiled Triton Kernel:} Reads strided scale tensors directly via \texttt{ks\_layer\_stride}/\texttt{vs\_layer\_stride} and performs exact FP32 RoPE in SRAM registers ($7.51\text{--}9.24$~ms $p50$, $\max|\Delta|\le 0.00024$, $1.000$ first-token match, zero Inductor compilation warmup).
+\end{enumerate}
+
+\subsection{Deterministic $O(1)$ Mid-Context Page Updates}
+Modifying page $P_j$ invokes \texttt{update\_page}, which re-encodes only $[S \mid P_j^{\text{new}}]$, automatically detects the differing local token span for \texttt{Mutated\_Span} priority, and atomically replaces slot $j$ without touching pages $0\dots j-1$ or $j+1\dots k-1$. Because the stale KV page is deleted and overwritten in place before any subsequent query runs, $0.00$ stale-value hallucination on overwritten pages is a structural guarantee of the storage architecture rather than a learned model behavior.
+
+% ============================================================================
+\section{Experimental Setup}
+\label{sec:setup}
+
+\paragraph{Hardware \& Frozen Backbones.}
+All GPU benchmarks run on a single NVIDIA L4 (22~GiB usable VRAM, PCIe Gen4) with frozen backbones (zero trainable parameters; verified zero parameter drift via float64 checksums before and after every run). We evaluate an observational cross-family $2\times 2$ (\texttt{QK-Norm} $\times$ Scale) grid: \texttt{Qwen/Qwen3-1.7B} (QK-Norm, Small), \texttt{Qwen/Qwen3-8B} (QK-Norm, Large)~\citep{yang2025qwen3}, \texttt{Llama-3.2-3B-Instruct} (No QK-Norm, Small), and \texttt{Meta-Llama-3.1-8B-Instruct} (No QK-Norm, Large)~\citep{dubey2024llama3}.
+
+\paragraph{Equalized Baselines.}
+Every KV-reuse baseline executes on the identical single-pass \flexattn{} engine with matched \texttt{populate\_cache} semantics:
+\begin{itemize}
+    \item \textbf{\texttt{Static 4K2V} ($M=0$):} Pure stitched Pre-RoPE KV with zero recomputation.
+    \item \textbf{\epic{} (\texttt{boundary\_only})~\citep{hu2025epic}:} Zero-Layer-0 recomputation of leading tokens per stitched page ($5\%$ and $15\%$).
+    \item \textbf{6-Stage Pipelined BF16 \cacheblend{} (\texttt{CB-BF16-Pipe})~\citep{yao2025cacheblend}:} Dense Layer-0 FlashAttention-2~\citep{dao2024flashattention2} pass, Layer-1 HKVD V-drift ranking, and balanced 6-stage loading-recomputation pipelining ($[1,2)$ + 5 balanced chunks across $[2,L)$ with per-stage CUDA events on \texttt{copy\_stream}, $<10^{-4}$ logit parity with non-pipelined \cacheblend{}). We also evaluate iso-memory \texttt{CB-4K2V} and async non-pipelined \texttt{CB-BF16}.
+    \item \textbf{Prefix Caching:} Uses a \flexattn{} rectangular-causal \texttt{BlockMask} for suffix recomputation (avoiding HuggingFace's quadratic 4D-mask slowdown and achieving linear suffix scaling).
+    \item \textbf{Unpack Kernel Baselines:} Vectorized \texttt{bf16\_eager}, exact \texttt{fp32\_eager}, and per-$k$-warmed in-place/strided BF16 \texttt{torch.compile}.
+\end{itemize}
+
+\paragraph{Benchmarks \& Statistical Rigor.}
+We evaluate: (1)~Cold-Pool 256-page E2E TTFT scaling ($k=4,8,16,32$, randomized group order, distinct cold subset per arm, warm CUDA allocator parity); (2)~Real 4K--8K LongBench~\citep{bai2024longbench} (\texttt{HotpotQA}, \texttt{2WikiMQA}, \texttt{MuSiQue}, $N=50$/task = $150$/model, middle-truncated at $8{,}160$ tokens with zero inter-page boundary drops + SQuAD article normalization); (3)~Controlled 32-template zero-lexical-overlap Paraphrase QA diagnostic ($N=48$, $k=16$, uniform intra-page offsets); (4)~High-power \texttt{HotpotQA} Distractor ($N=300$, $k=10$)~\citep{yang2018hotpotqa} and Retrieve-then-Stitch \texttt{RULER} 16K/32K (1K active window)~\citep{hsieh2024ruler} (\texttt{mk\_niah} $N=100$, \texttt{vt} $N=60$); (5)~Stale-value $O(1)$ updates, true micro-batched 16-token decode serving ($B=1,4,8$, in-timer \texttt{q\_bge}), and analytical pinned host-RAM capacity; and (6)~Zero-leakage 8-window WikiText-2 causal PPL ($30{,}720$ context / $2{,}040$ scored continuation tokens). All significance tests use paired permutation (continuous F1) or exact McNemar (binary accuracy) with uniform Holm-Bonferroni correction across simultaneous comparisons, plus Student-$t$ TOST ($\Delta=\pm 0.05$) for document-order invariance.
+
+% ============================================================================
+\section{Evaluation}
+\label{sec:eval}
+
+\subsection{Cold-Pool E2E TTFT Scaling \& \flexattn{} Ablation}
+\label{sec:eval_scaling}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/ttft_scaling.pdf}
+\caption{Cold-pool 256-page E2E TTFT scaling ($k=4\to 32$, $p50$ ms, log scale) across three frozen backbones on NVIDIA L4. Whole-page non-pipelined \chronokv{} (\texttt{Br-5\% NP}) achieves $8.2\times\text{--}12.0\times$ speedup over full prefill and $1.43\times\text{--}1.44\times$ over 6-stage pipelined \texttt{CB-BF16-Pipe-5\%} at $k=32$ (8K tokens).}
+\label{fig:ttft_scaling}
+\end{figure*}
+
+\begin{table*}[t]
+\centering
+\caption{Cold-Pool 256-Page E2E TTFT Scaling ($k=4,8,16,32$, $p50$ ms, 10 repeats, randomized group order, distinct cold host subset per arm, matched \texttt{populate\_cache=False}) against 6-stage loading-recomputation pipelined \texttt{CB-BF16-Pipe}. Whole-page non-pipelined \texttt{Br-NP} (bolded where fastest) consistently outperforms 3-stage \texttt{Br-Pipe} on \texttt{4K2V}. Speedup columns compare \texttt{Br-Pipe} vs.\ \texttt{CB-BF16-Pipe} (standalone includes measured \texttt{q\_bge\_encode\_ms}: $8.58$~ms \texttt{1.7B}, $9.13$~ms \texttt{Llama-8B}, $27.15$~ms \texttt{Qwen3-8B}).}
+\label{tab:scaling}
+\setlength{\tabcolsep}{3.5pt}
+\scriptsize
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lcccccccccccc@{}}
+\toprule
+Model & $k$ & \texttt{4K2V}/\texttt{BF16} & Static & \texttt{EPIC-5\%} & \texttt{Br-5\%} & \texttt{CB-BF16-5\%} & \texttt{Br-15\%} & \texttt{CB-BF16-15\%} & Raw-Text & \texttt{Br5} vs.\ \texttt{CBP5} & \texttt{Br15} vs.\ \texttt{CBP15} & \texttt{Br5}/\texttt{Br15} \\
+ & & Asm & NP / Pipe & Pipe & \textbf{NP} / Pipe & Async / Pipe & \textbf{NP} / Pipe & Async / Pipe & TTFT & Upstr./Stand. & Upstr./Stand. & vs.\ Raw \\
+\midrule
+\multirow{4}{*}{\texttt{Qwen3-1.7B}}
+ & 4  & 2.7 / 10.1 & 45.8 / 46.4 & 49.2 & \textbf{52.3} / 52.9 & 57.7 / 52.7 & \textbf{62.5} / 63.2 & 67.7 / 62.8 & 71.8 & 0.99$\times$ / 0.86$\times$ & 0.99$\times$ / 0.87$\times$ & 1.36$\times$ / 1.14$\times$ \\
+ & 8  & 4.9 / 19.3 & 47.7 / 48.7 & 61.2 & \textbf{64.7} / 65.1 & 75.3 / 65.6 & \textbf{65.1} / 66.7 & 76.1 / 66.3 & 163.5 & 1.01$\times$ / 0.89$\times$ & 0.99$\times$ / 0.88$\times$ & 2.51$\times$ / 2.45$\times$ \\
+ & 16 & 9.2 / 37.8 & 52.0 / 53.2 & 67.2 & \textbf{71.9} / 72.9 & 95.7 / 76.1 & \textbf{86.5} / 88.5 & 114.3 / 103.6 & 366.1 & 1.04$\times$ / 0.93$\times$ & 1.17$\times$ / 1.07$\times$ & 5.02$\times$ / 4.13$\times$ \\
+ & 32 & 17.8 / 74.7 & 61.0 / 66.3 & 93.3 & \textbf{106.2} / 111.3 & 176.6 / 152.1 & \textbf{175.7} / 179.4 & 245.1 / 219.2 & 869.5 & \textbf{1.37$\times$} / \textbf{1.27$\times$} & \textbf{1.22$\times$} / \textbf{1.17$\times$} & \textbf{7.82$\times$} / \textbf{4.85$\times$} \\
+\midrule
+\multirow{4}{*}{\texttt{Llama-3.1-8B}}
+ & 4  & 3.2 / 11.8 & 79.9 / 82.5 & 88.8 & \textbf{90.6} / 95.1 & 101.0 / 99.7 & \textbf{108.2} / 110.0 & 113.1 / 110.9 & 336.0 & 1.05$\times$ / 0.96$\times$ & 1.01$\times$ / 0.93$\times$ & 3.53$\times$ / 3.05$\times$ \\
+ & 8  & 5.7 / 22.4 & 85.8 / 90.5 & 111.2 & \textbf{113.7} / 118.9 & 136.3 / 131.5 & \textbf{157.7} / 168.8 & 180.4 / 178.0 & 699.1 & 1.11$\times$ / 1.03$\times$ & 1.05$\times$ / 1.00$\times$ & 5.88$\times$ / 4.14$\times$ \\
+ & 16 & 10.6 / 43.5 & 97.1 / 103.1 & 138.2 & \textbf{145.2} / 149.9 & 204.4 / 189.2 & \textbf{276.8} / 289.6 & 334.4 / 322.7 & 1,471.7 & 1.26$\times$ / 1.19$\times$ & 1.11$\times$ / 1.08$\times$ & 9.82$\times$ / 5.08$\times$ \\
+ & 32 & 20.3 / 85.7 & 119.9 / 124.7 & 236.3 & \textbf{252.3} / 267.5 & 385.9 / 361.2 & \textbf{497.7} / 503.2 & 618.3 / 601.4 & 2,984.2 & \textbf{1.35$\times$} / \textbf{1.31$\times$} & \textbf{1.20$\times$} / \textbf{1.17$\times$} & \textbf{11.16$\times$} / \textbf{5.93$\times$} \\
+\midrule
+\multirow{4}{*}{\texttt{Qwen3-8B}}
+ & 4  & 3.6 / 13.2 & 85.1 / 87.2 & 93.8 & \textbf{95.8} / 101.4 & 106.6 / 104.0 & \textbf{116.3} / 117.9 & 122.1 / 118.4 & 342.9 & 1.03$\times$ / 0.81$\times$ & 1.00$\times$ / 0.82$\times$ & 3.38$\times$ / 2.91$\times$ \\
+ & 8  & 6.3 / 25.2 & 91.7 / 96.2 & 113.8 & \textbf{117.2} / 121.9 & 141.2 / 133.1 & \textbf{167.8} / 177.2 & 192.8 / 189.2 & 726.7 & 1.09$\times$ / 0.89$\times$ & 1.07$\times$ / 0.93$\times$ & 5.96$\times$ / 4.10$\times$ \\
+ & 16 & 11.8 / 49.1 & 104.7 / 109.9 & 146.1 & \textbf{152.3} / 155.7 & 217.1 / 199.9 & \textbf{286.8} / 299.9 & 350.4 / 338.6 & 1,557.5 & 1.28$\times$ / 1.09$\times$ & 1.13$\times$ / 1.03$\times$ & 10.00$\times$ / 5.19$\times$ \\
+ & 32 & 22.8 / 96.8 & 130.1 / 134.5 & 264.5 & \textbf{270.0} / 280.6 & 420.7 / 387.5 & \textbf{511.0} / 515.7 & 657.9 / 632.0 & 3,246.5 & \textbf{1.38$\times$} / \textbf{1.26$\times$} & \textbf{1.23$\times$} / \textbf{1.16$\times$} & \textbf{11.57$\times$} / \textbf{6.29$\times$} \\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}
+
+Figure~\ref{fig:ttft_scaling} and Table~\ref{tab:scaling} report cold-pool E2E TTFT scaling from $k=4$ (1K) to $k=32$ (8K). Three systems findings stand out:
+\begin{enumerate}
+    \item \textbf{Zero-Copy Assembly \& Pipelining Crossover:} Eliminating the $4\times$ per-page GPU \texttt{.contiguous()} copies reduces 8K \texttt{4K2V} assembly to $17.8\text{--}22.8$~ms (agreeing with our kernel microbenchmark's $18.1\text{--}23.1$~ms within $0.3\text{--}0.4$~ms). At this speed, whole-page double-buffered \texttt{Br-NP} consistently outperforms 3-stage \texttt{Br-Pipe} (e.g., at $k=32$, \texttt{Br5-NP} achieves $106.2/252.3/270.0$~ms vs.\ \texttt{Br5-Pipe}'s $111.3/267.5/280.6$~ms, with $0.0\%$ net H2D hidden) because Python multi-stage launch overhead exceeds the tiny sub-byte transfer time. In contrast, on $4.49\times$ heavier BF16 pages, 6-stage \texttt{CB-BF16-Pipe} genuinely hides $24.5\text{--}33.2$~ms of H2D transfer at $5\%$ budget ($16.9\text{--}25.9$~ms at $15\%$). We therefore recommend whole-page \texttt{Br-NP} as the default \texttt{4K2V} execution mode.
+    \item \textbf{Sustained Speedup Over 6-Stage \texttt{CB-BF16-Pipe}:} At $k=4$, \chronokv{} is at parity with \cacheblend{} ($0.99\times\text{--}1.05\times$ upstream). At $k=32$, eliminating dense Layer-0 plus $4.49\times$ compressed H2D yields \textbf{$1.35\times\text{--}1.38\times$} at iso-5\% ($1.26\times\text{--}1.31\times$ standalone; $1.43\times\text{--}1.44\times$ with whole-page \texttt{Br5-NP}) and \textbf{$1.20\times\text{--}1.23\times$} at iso-15\% ($1.16\times\text{--}1.17\times$ standalone; $1.21\times\text{--}1.25\times$ with \texttt{Br15-NP}), alongside $7.82\times\text{--}11.57\times$ ($8.18\times\text{--}12.02\times$ with \texttt{Br5-NP}) over Raw-Text.
+    \item \textbf{Zero-Recompile \flexattn{} vs.\ 4D SDPA:} At $k=32$ (\texttt{Bridge-15\%} attention prefill $p50$), \flexattn{} accelerates 4D boolean SDPA by \textbf{$1.32\times$} on \texttt{Qwen3-1.7B} ($159.3$ vs.\ $210.4$~ms, $\max|\Delta|=0.625$), \textbf{$1.26\times$} on \texttt{Llama-3.1-8B} ($478.7$ vs.\ $605.2$~ms, $\max|\Delta|=0.500$), and \textbf{$1.33\times$} on \texttt{Qwen3-8B} ($489.6$ vs.\ $649.1$~ms, $\max|\Delta|=0.344$), with $100\%$ first-token exact match and zero Dynamo frame recompiles across both fixed and variable query lengths on all three models.
+\end{enumerate}
+
+\subsection{LongBench 4K--8K Multi-Doc QA \& Controlled Paraphrase Diagnostic}
+\label{sec:eval_qa}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/longbench_pareto.pdf}
+\caption{Real 4K--8K LongBench pooled F1 ($N=150$/model) vs.\ E2E TTFT $p50$ Pareto frontier. \texttt{Bridge-Dual-15\%} recovers $88.8\%$ of \texttt{Raw-Text} on \texttt{Llama-3.1-8B} and ranks \#1 among KV-reuse arms on \texttt{Qwen3-8B} ($69.6\%$ of \texttt{Raw-Text}, $-14.4$~pp gap) at $1.18\times\text{--}1.19\times$ lower latency than \texttt{CB-BF16-Pipe-15\%}, while trailing \texttt{CB-BF16-Pipe-15\%} and \texttt{EPIC-15\%} on \texttt{Qwen3-1.7B}.}
+\label{fig:longbench_pareto}
+\end{figure*}
+
+\begin{table*}[t]
+\centering
+\caption{Real 4K--8K LongBench Multi-Doc QA (\texttt{HotpotQA}, \texttt{2WikiMQA}, \texttt{MuSiQue}, $N=50$/task = $150$/model, middle-truncated at $8{,}160$ tokens with zero inter-page boundary drops + SQuAD article normalization, symmetric 6-stage pipelined \texttt{CB-BF16-Pipe}).}
+\label{tab:longbench}
+\setlength{\tabcolsep}{4pt}
+\scriptsize
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Arm ($15\%$ unless noted) & \texttt{Qwen3-1.7B} F1 (H/W/M) & $p50$ ms & \texttt{Llama-3.1-8B} F1 (H/W/M) & $p50$ ms & \texttt{Qwen3-8B} F1 (H/W/M) & $p50$ ms \\
+\midrule
+\texttt{Static 4K2V} ($M=0$) & 0.1777 (0.201/0.265/0.068) & 77.5 & 0.3904 (0.452/0.353/0.367) & 134.7 & 0.2359 (0.339/0.214/0.155) & 144.4 \\
+\texttt{EPIC-5\%} (Boundary) & 0.1950 (0.226/0.301/0.058) & 105.0 & 0.3858 (0.442/0.366/0.350) & 248.6 & 0.2948 (0.414/0.263/0.208) & 273.5 \\
+\texttt{EPIC-15\%} (Boundary) & 0.2308 (0.306/0.299/0.088) & 177.7 & 0.4151 (0.471/0.433/0.341) & 491.9 & 0.3169 (0.421/0.283/0.247) & 518.7 \\
+\texttt{Layer0-QK Only 15\%} & 0.2121 (0.232/0.303/0.101) & 188.3 & 0.3942 (0.518/0.268/0.397) & 504.0 & 0.2802 (0.390/0.281/0.170) & 519.0 \\
+\texttt{Semantic Only 15\%} & 0.2176 (0.224/0.318/0.111) & 190.8 & 0.4040 (0.520/0.345/0.347) & 499.9 & 0.3108 (0.375/0.330/0.227) & 523.6 \\
+\texttt{Lexical-IDF Only 15\%} & 0.2119 (0.260/0.250/0.127) & 164.6 & 0.3850 (0.437/0.374/0.344) & 453.5 & 0.3121 (0.397/0.323/0.216) & 483.2 \\
+\texttt{Query-Only 15\%} & 0.2227 (0.260/0.282/0.126) & 192.3 & \textbf{0.4256} (0.519/0.401/0.357) & 499.1 & 0.3225 (0.423/0.301/0.243) & 527.0 \\
+\texttt{Bridge-Dual 5\%} & 0.2087 (0.268/0.246/0.111) & \textbf{118.5} & 0.3696 (0.430/0.295/0.384) & \textbf{260.9} & 0.2937 (0.363/0.283/0.234) & \textbf{284.9} \\
+\textbf{\texttt{Bridge-Dual 15\%}} & 0.2164 (0.263/0.256/0.131) & \textbf{194.0} & \textbf{0.4246} (0.520/0.387/0.367) & \textbf{506.7} & \textbf{0.3296} (0.406/0.315/0.268) & \textbf{531.4} \\
+\texttt{CacheBlend 4K2V 15\%} & 0.2205 (0.267/0.326/0.068) & 204.4 & 0.4143 (0.526/0.357/0.359) & 565.0 & 0.2704 (0.387/0.225/0.200) & 595.1 \\
+\texttt{CB-BF16-Pipe 15\%} & \textbf{0.2374} (0.330/0.277/0.105) & 235.7 & 0.4175 (0.531/0.366/0.355) & 597.2 & 0.2993 (0.431/0.245/0.222) & 630.5 \\
+\midrule
+\texttt{Raw-Text} (Full Prefill) & 0.3086 (0.349/0.338/0.238) & 903.8 & 0.4779 (0.516/0.509/0.408) & 2,992.9 & 0.4736 (0.604/0.430/0.387) & 3,177.6 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\paragraph{LongBench 4K--8K (Figure~\ref{fig:longbench_pareto}, Table~\ref{tab:longbench}).}
+On \texttt{Qwen3-8B}, \texttt{Bridge-Dual-15\%} ($0.3296$ F1) ranks \#1 among all 11 KV-reuse arms ($p_{\text{Holm}}=0.0040$ vs.\ Static), outperforming \texttt{EPIC-15\%} ($0.3169$) and \texttt{CB-BF16-Pipe-15\%} ($0.2993$) while running $1.19\times$ faster than \texttt{CB-BF16-Pipe-15\%} at $4.49\times$ lower KV RAM; however, all KV-reuse arms still leave a substantial gap to full prefill on \texttt{Qwen3-8B} ($69.6\%$ recovery of \texttt{Raw-Text}'s $0.4736$, $-14.4$~pp). On \texttt{Llama-3.1-8B}, \texttt{Query-Only 15\%} ($0.4256$) and \texttt{Bridge-Dual-15\%} ($0.4246$, $88.8\%$ of \texttt{Raw-Text}) lead all external baselines at $1.18\times$ lower latency than \texttt{CB-BF16-Pipe-15\%}. On \texttt{Qwen3-1.7B}, \texttt{Bridge-Dual-15\%} ($0.2164$, $70.1\%$ of \texttt{Raw-Text}) trails \texttt{CB-BF16-Pipe-15\%} ($0.2374$) and \texttt{EPIC-15\%} ($0.2308$). Across $N=150$ pooled items with 10 simultaneous Holm tests, pairwise gains of $+0.7\text{--}3.0$~pp over \texttt{CB-BF16-Pipe-15\%} and \texttt{EPIC-15\%} on 8B models do not reach Holm significance ($p_{\text{Holm}}=1.0$).
+
+\begin{table*}[t]
+\centering
+\caption{Controlled Synthetic Paraphrase QA Diagnostic ($N=48$, 32 unique zero-lexical-overlap templates, $k=16$ pages = 4K, uniform intra-page offsets, Substring Match / Extracted EM).}
+\label{tab:paraphrase}
+\setlength{\tabcolsep}{3.5pt}
+\scriptsize
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lcccccccccc@{}}
+\toprule
+Model & \texttt{Static} & \texttt{EPIC-15\%} & \texttt{Lexical-IDF} & \texttt{Layer0-QK} & \textbf{\texttt{Semantic Only}} & \textbf{\texttt{Bridge-Dual 15\%}} & \texttt{CB-BF16 15\%} & \texttt{Raw-Text} & \texttt{Dual} vs.\ \texttt{Lex} ($p_{\text{Holm}}$) & \texttt{Dual} vs.\ \texttt{EPIC} ($p_{\text{Holm}}$) \\
+\midrule
+\texttt{Qwen3-1.7B}   & 0.292/0.063 & 0.333/0.125 & 0.333/0.104 & 0.333/0.125 & \textbf{0.438}/0.188 & 0.396/0.167 & 0.458/0.271 & 0.479/0.250 & $+6.3$~pp (1.000) & $+6.3$~pp (1.000) \\
+\texttt{Llama-3.1-8B} & 0.708/0.417 & 0.708/0.417 & 0.750/0.438 & 0.771/0.458 & \textbf{0.792}/0.479 & 0.750/0.438 & 0.750/0.438 & 0.875/0.563 & $0.0$~pp (1.000) & $+4.2$~pp (1.000) \\
+\texttt{Qwen3-8B}     & 0.271/0.083 & 0.333/0.167 & 0.354/0.188 & 0.604/0.333 & \textbf{0.688}/\textbf{0.396} & \textbf{0.646}/\textbf{0.354} & 0.396/0.208 & 0.583/0.333 & \textbf{$+29.2$~pp} (\textbf{0.0010}) & \textbf{$+31.3$~pp} (\textbf{0.0002}) \\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}
+
+\paragraph{Controlled Synthetic Paraphrase QA Diagnostic (Table~\ref{tab:paraphrase}).}
+To isolate neural semantic bridging from lexical matching, we construct a controlled synthetic diagnostic with 32 disjoint zero-lexical-overlap templates at uniform intra-page offsets ($N=48$, $k=16$). On \texttt{Qwen3-8B}, neural bridging yields a large, statistically significant gain: both \texttt{Semantic Only} ($0.6875$ Sub / $0.3958$ EM, $p_{\text{Holm}}\le 0.00012$) and \texttt{Bridge-Dual-15\%} ($0.6458$ / $0.3542$) outperform \texttt{EPIC-15\%} ($+31.3$~pp, $p_{\text{Holm}}=0.00018$), \texttt{Lexical-IDF} ($+29.2$~pp, $p_{\text{Holm}}=0.00104$), and \texttt{CB-BF16-15\%} ($+25.0$~pp, $p_{\text{Holm}}=0.00183$). Notably, \texttt{Semantic Only} and \texttt{Bridge-Dual-15\%} exceed \texttt{Raw-Text} ($0.5833$) on \texttt{Qwen3-8B} because BGE 4-span scoring concentrates refresh budget on the target passage while leaving distractor pages weakly bridged (acting as implicit distractor suppression). On \texttt{Qwen3-1.7B} and \texttt{Llama-3.1-8B}, \texttt{Bridge-Dual-15\%} ties or trails \texttt{CB-BF16-15\%} ($0.396$ vs.\ $0.458$ on \texttt{1.7B}; $0.750$ vs.\ $0.750$ on \texttt{Llama-8B}) and trails \texttt{Semantic Only} by $-4.2$~pp because the boundary ramp consumes part of the $15\%$ budget, with no Holm-significant pairwise differences at $N=48$.
+
+\paragraph{High-Power \texttt{HotpotQA} ($N=300$) \& Retrieve-then-Stitch \texttt{RULER} 16K/32K.}
+On \texttt{HotpotQA} Distractor ($k=10$, $N=300$), \texttt{Bridge-15\%} on \texttt{Llama-3.1-8B} ($0.6172$ F1 / $0.4733$ EM, $123.0$~ms) significantly beats \texttt{EPIC-15\%} ($0.5159$, $+10.13$~pp, $p_{\text{Holm}}=0.0007$), \texttt{Static} ($0.5232$, $p_{\text{Holm}}=0.0007$), and \texttt{CB-15\%} ($0.5462$, $p_{\text{Holm}}=0.0075$) and passes document-order invariance TOST ($0.6172$ vs.\ $0.6169$, $p_{\text{TOST}}=0.0071$, $\Delta=\pm 0.05$). On \texttt{Qwen3-1.7B}, \texttt{Bridge-10\%} ($0.4033$) beats \texttt{CB-10\%} ($0.3588$, $p_{\text{Holm}}=0.0476$), whereas \texttt{Bridge-15\%} ($0.3972$) does not reach Holm significance ($p_{\text{Holm}}=0.927\text{--}1.000$) and fails TOST ($p_{\text{TOST}}=0.1001$). On randomized-offset Retrieve-then-Stitch \texttt{RULER} 16K/32K (1K active window, top-4 BGE-retrieved pages across all arms) \texttt{mk\_niah} ($N=100$), \texttt{Bridge-15\%} recovers $97.6\%\text{--}100\%$ of Raw-Text ($0.79\text{--}0.83$), beating \epic{} by $+8\text{--}34$~pp and \cacheblend{} by $+12\text{--}40$~pp ($p_{\text{Holm}}\le 0.0049$ on 3/4 cells).
+
+\subsection{$O(1)$ Updates, Batched-Decode Serving \& RAM Wall}
+\label{sec:eval_systems}
+
+\begin{table*}[t]
+\centering
+\caption{Systems Benchmarks ($k=32$): Stale-value $O(1)$ updates vs.\ \flexattn{} rectangular-causal prefix caching (mean over $\text{pos}=0,8,16,24,31$), true batched 16-token decode serving ($B=1\to 4\to 8$, pipelined prefill + in-timer \texttt{q\_bge}), logged steady-state break-even, and analytical 128~GiB pinned host-RAM capacity.}
+\label{tab:systems}
+\setlength{\tabcolsep}{4pt}
+\scriptsize
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Model & $O(1)$ Update vs.\ Prefix Cache & Hit / Stale & $B=8$ ($k=32$) \texttt{Br5}/\texttt{Br15} vs.\ \texttt{CBP5}/\texttt{CBP15}/Raw & \texttt{Br5} Scaling $B=1\!\to\!4\!\to\!8$ & Break-Even & 128~GiB RAM \\
+ & (mean; \texttt{idx=31}) & Halluc. & Throughput (\texttt{req/s}) & ($k=16$ / $k=32$) & ($k=32$) & \texttt{4K2V} vs.\ \texttt{BF16} \\
+\midrule
+\texttt{Qwen3-1.7B}   & \textbf{73.6} vs.\ 462.8~ms (\textbf{6.29$\times$}; 73.3 vs.\ 55.3) & 0.40 / \textbf{0.00} & \textbf{2.50}/\textbf{2.11} vs.\ 2.32/1.97/0.84 (1.08$\times$/1.07$\times$, 2.98$\times$/2.51$\times$) & 1.43$\to$4.04$\to$4.53 / 1.33$\to$2.51$\to$2.50 & \textbf{3.38} q & \textbf{656} vs.\ 146 \\
+\texttt{Llama-3.1-8B} & \textbf{165.1} vs.\ 1,562.0~ms (\textbf{9.46$\times$}; 163.2 vs.\ 144.2) & \textbf{1.00} / \textbf{0.00} & \textbf{1.03}/\textbf{0.82} vs.\ 0.93/0.76/0.27 (1.11$\times$/1.08$\times$, 3.81$\times$/3.04$\times$) & 0.85$\to$1.96$\to$1.96 / 0.72$\to$1.03$\to$1.03 & \textbf{1.69} q & \textbf{574} vs.\ 128 \\
+\texttt{Qwen3-8B}     & \textbf{179.4} vs.\ 1,696.9~ms (\textbf{9.46$\times$}; 180.7 vs.\ 153.5) & \textbf{0.80} / \textbf{0.00} & \textbf{0.96}/\textbf{0.78} vs.\ 0.87/0.72/0.25 (1.10$\times$/1.08$\times$, 3.84$\times$/3.12$\times$) & 0.81$\to$1.84$\to$1.84 / 0.68$\to$0.96$\to$0.96 & \textbf{1.71} q & \textbf{510} vs.\ 113 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}
+
+Table~\ref{tab:systems} verifies three core systems properties:
+\begin{itemize}
+    \item \textbf{Rectangular-Causal $O(1)$ Updates:} Prefix suffix recomputation scales linearly with suffix length (e.g., \texttt{Llama-3.1-8B}: $3{,}017.4 / 2{,}301.6 / 1{,}564.4 / 782.5 / 144.2$~ms across $32/24/16/8/1$ suffix pages vs.\ $3{,}001.2$~ms full prefill). \chronokv{}'s constant-time update achieves \textbf{$6.29\times\text{--}9.46\times$} mean speedup (trailing prefix caching only at the final page \texttt{idx=31} where suffix length is 1). While $0.00$ stale hallucination across all 15 trials is a structural guarantee of in-place page deletion, post-update recall at $5\%$ bridge budget is $0.80\text{--}1.00$ on 8B models and $0.40$ on \texttt{Qwen3-1.7B}.
+    \item \textbf{True Batched-Decode Serving:} Micro-batching 16-token decode enforces a VRAM-safe micro-batch cap (\texttt{max\_mb} $=8/4$ on \texttt{1.7B} for $k=16/32$, and \texttt{max\_mb} $=4/2$ on 8B for $k=16/32$; peak VRAM $8.8\text{--}20.4$~GiB on 22~GiB L4), which explains why throughput plateaus from $B=4\to 8$ whenever $B > \texttt{max\_mb}$. At $B=8, k=32$, \texttt{Br-5\%} reaches $2.98\times\text{--}3.84\times$ over Raw-Text and $1.07\times\text{--}1.11\times$ over \texttt{CB-BF16-Pipe}. At $k=16, B=8$ on \texttt{Qwen3-1.7B}, however, in-timer \texttt{q\_bge} encoding causes \texttt{CB-BF16-Pipe-5\%} ($4.64$~req/s) to edge out \texttt{Br-5\%} ($4.53$~req/s, $0.98\times$).
+    \item \textbf{Break-Even \& Capacity:} Logged steady-state ingestion amortizes in $1.69\text{--}3.38$ queries, while $4.49\times$ compression stores $510\text{--}656$ 8K-token documents in 128~GiB pinned host RAM vs.\ $113\text{--}146$ in BF16.
+\end{itemize}
+
+\subsection{2$\times$2 QK-Norm Diagnostic, Causal PPL \& Kernels}
+\label{sec:eval_qknorm}
+
+\begin{table*}[t]
+\centering
+\caption{Zero-Leakage 8-Window WikiText-2 Causal PPL ($30{,}720$ context / $2{,}040$ eval tokens) and $k=32$ Unpack+RoPE Kernel Benchmarks (20 repeats, all latencies and speedup ratios $p50$-matched, per-$k$-warmed in-place BF16 \texttt{torch.compile}).}
+\label{tab:qknorm}
+\setlength{\tabcolsep}{3.5pt}
+\scriptsize
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lccccccccc@{}}
+\toprule
+Model (\texttt{QK-Norm}, Scale) & Triton FP32 $p50$ vs.\ \texttt{bf16\_eager} / \textbf{\texttt{torch.compile}} / \texttt{fp32\_eager} & Max Diff (Triton / \texttt{comp.}) & Raw BF16 & Stitched BF16 & \texttt{4K2V} Per-Ch & \texttt{EPIC-5\%} & \textbf{\texttt{Bridge-5\%}} ($\Delta$) & Per-Tok \texttt{4K2V} \\
+\midrule
+\texttt{Qwen3-1.7B} (Yes, S)  & 7.51~ms (4.50$\times$ / 0.84$\times$ [\textbf{6.30~ms}] / 11.53$\times$) & 0.0 / 0.0         & 15.71 & 19.07 & 18.57 & 18.10 & \textbf{17.85} ($-0.72$) & 29.19 ($+10.62$) \\
+\texttt{Llama-3.2-3B} (No, S) & 7.60~ms (4.48$\times$ / 0.84$\times$ [\textbf{6.38~ms}] / 11.45$\times$) & 0.0 / 0.0         &  8.19 & 10.30 & 10.41 & 10.17 & \textbf{9.58} ($-0.83$)  & 10.41 ($-0.00$) \\
+\texttt{Llama-3.1-8B} (No, L) & 8.55~ms (4.86$\times$ / 0.83$\times$ [\textbf{7.11~ms}] / 12.38$\times$) & 0.00024 / 0.01562 &  6.15 &  7.31 &  7.35 &  7.25 & \textbf{6.89} ($-0.46$)  &  7.36 ($+0.01$) \\
+\texttt{Qwen3-8B} (Yes, L)    & 9.24~ms (5.44$\times$ / 0.89$\times$ [\textbf{8.20~ms}] / 14.13$\times$) & 0.00024 / 0.0     &  9.66 & 11.83 & 11.93 & 11.60 & \textbf{11.34} ($-0.59$) & 11.94 ($+0.02$) \\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}
+
+Table~\ref{tab:qknorm} shows two key findings:
+\begin{enumerate}
+    \item \textbf{Per-Channel Quantization \& QK-Norm:} Per-channel \texttt{4K2V} preserves stitched BF16 PPL within $-0.50\text{ to }+0.11$ across all four models, while \texttt{Bridge-5\%} consistently reduces PPL ($-0.46\text{ to }-0.83$) beyond \texttt{EPIC-5\%}. In contrast, naive per-token INT4 $\mathbf{K}_{\text{pre}}$ collapses on \texttt{Qwen3-1.7B} ($+10.62$~PPL, $-78.1$~pp CopyEM, mean token kurtosis $40.02$), whereas \texttt{Qwen3-8B} exhibits elevated kurtosis ($20.75$ vs.\ Llama $10.32\text{--}10.80$) without 4-bit collapse ($+0.02$~PPL).
+    \item \textbf{In-Place \texttt{torch.compile} vs.\ Triton:} Once eager \texttt{.contiguous()} copies and out-of-place HBM round-trips are eliminated and per-$k$ warmup is applied, \textbf{in-place BF16 \texttt{torch.compile} ($6.30\text{--}8.20$~ms $p50$) beats our FP32-register Triton kernel ($7.51\text{--}9.24$~ms $p50$, $0.83\times\text{--}0.89\times$) by $11\%\text{--}17\%$}. We therefore recommend \texttt{torch.compile} when BF16 RoPE and warmup are acceptable, and Triton ($4.48\times\text{--}5.44\times$ vs.\ \texttt{bf16\_eager}, $11.45\times\text{--}14.13\times$ vs.\ \texttt{fp32\_eager}, $\max|\Delta|\le 0.00024$) when exact FP32 RoPE or zero-warmup deployment is required.
+\end{enumerate}
+
+% ============================================================================
+\section{Limitations and Future Work}
+\label{sec:limitations}
+
+\begin{enumerate}
+    \item \textbf{Multi-Hop Variable Tracking (Retrieve-then-Stitch \texttt{RULER vt}, $N=60$):} Under leak-free single-hop retrieval (intermediate variables excluded from routing), \texttt{Bridge-15\%} underperforms on 4-hop variable chains on \texttt{Llama-3.1-8B} ($0.2500$ at 16K vs.\ Raw $0.3833$ / \epic{} $0.4500$; $0.1500$ at 32K vs.\ Raw $0.2167$ / \epic{} $0.3167$), because intermediate hops absent from the query receive less refresh than broad boundary recomputation.
+    \item \textbf{LongBench Recovery Gap, Statistical Power \& Small-Model Recall:} While \texttt{Bridge-Dual-15\%} ranks \#1 among KV-reuse arms on \texttt{Qwen3-8B}, it recovers $69.6\%$ of \texttt{Raw-Text} ($-14.4$~pp), and pairwise $+0.7\text{--}3.0$~pp gains over \texttt{CB-BF16-Pipe-15\%} and \texttt{EPIC-15\%} require larger samples ($N\ge 300$/task) for Holm significance under 10 simultaneous tests. Similarly, $O(1)$ post-update recall at $5\%$ budget is $0.40$ on \texttt{Qwen3-1.7B} vs.\ $0.80\text{--}1.00$ on 8B models.
+    \item \textbf{Decode Amdahl Limit \& Hardware Scope:} Because \texttt{4K2V} unpacks into BF16 VRAM prior to attention, 16-token batched decode is unaccelerated, capping $B=8, k=32$ throughput gains vs.\ \texttt{CB-BF16-Pipe} at $1.07\times\text{--}1.11\times$ (and $0.98\times$ at $k=16$ on \texttt{Qwen3-1.7B} due to in-timer \texttt{q\_bge}), while 22~GiB L4 VRAM caps decode micro-batch sizes (\texttt{max\_mb} $=2\text{--}4$). Avoiding BF16 materialization via fused quantized Pre-RoPE FlashDecoding kernels, continuous-batching engine integration (vLLM/SGLang), and A100/H100 evaluation remain future work.
+\end{enumerate}
+
+% ============================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+
+\chronokv{} demonstrates that combining zero-Layer-0 hybrid neural-lexical bridging, zero-recompile \flexattn{} single-pass query fusion, and zero-copy layer-major \texttt{4K2V} Pre-RoPE pinned storage delivers $4.49\times$ host-RAM capacity, $6.29\times\text{--}9.46\times$ $O(1)$ mid-context updates with zero stale hallucinations by construction, $1.20\times\text{--}1.38\times$ TTFT speedup over 6-stage pipelined BF16 \cacheblend{} at 8K context (up to $1.43\times\text{--}1.44\times$ with whole-page non-pipelined assembly), and strong zero-lexical-overlap paraphrase retrieval on frozen LLMs. All source code, CPU unit and parity tests, figure generation scripts, result verification scripts, and raw L4 evaluation logs are released at \url{https://github.com/arielfikru/chronokv-research}.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\end{document}
