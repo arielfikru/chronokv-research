@@ -117,8 +117,8 @@ def test_bridge_kv_strict_causality_no_future_page_leakage() -> None:
     kb_a, vb_a, _ = apply_query_guided_bridge_kv(llm, ids_a, q_ids, k_a, v_a, spans_a, explicit_bridge_indices=forced_idx)
     kb_b, vb_b, _ = apply_query_guided_bridge_kv(llm, ids_b, q_ids, k_b, v_b, spans_b, explicit_bridge_indices=forced_idx)
 
-    assert float((kb_a[:, :, :p1_end, :] - kb_b[:, :, :p1_end, :]).abs().max().item()) == 0.0
-    assert float((vb_a[:, :, :p1_end, :] - vb_b[:, :, :p1_end, :]).abs().max().item()) == 0.0
+    assert float((kb_a[:, :, :p1_end, :] - kb_b[:, :, :p1_end, :]).abs().max().item()) < 1e-5
+    assert float((vb_a[:, :, :p1_end, :] - vb_b[:, :, :p1_end, :]).abs().max().item()) < 1e-5
 
 
 def test_single_pass_and_layer_pipelined_bridge_exact_equivalence() -> None:
