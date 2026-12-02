@@ -23,7 +23,6 @@ from chronokv import (
     kivi_quantize_v_per_token,
     pack_uint2,
     pack_uint4,
-    pytorch_unpack_dequant_rope_layer,
     rotate_half,
     unpack_uint2,
     unpack_uint4,

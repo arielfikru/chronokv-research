@@ -432,7 +432,6 @@ def run_triton_systems_and_pipelining_bench(
         t_comp_p50 = t_comp_s["p50"] if t_comp_s else 0.0
         np4_m = _dist_stats(non_pipe_4k2v_e2e)["p50"]
         p4_m = _dist_stats(pipe_4k2v_e2e)["p50"]
-        npb_m = _dist_stats(non_pipe_bf16_e2e)["p50"]
         pb_m = _dist_stats(pipe_bf16_e2e)["p50"]
         raw_m = _dist_stats(raw_ttft_ms)["p50"]
         asm_m = _dist_stats(triton_async_tot)["p50"]

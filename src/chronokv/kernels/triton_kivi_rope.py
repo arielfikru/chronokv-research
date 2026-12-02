@@ -917,7 +917,6 @@ class AsyncLayerPipelinedUnpacker:
         """H2D + Triton unpack+RoPE for ONE layer across `k` pages into `[H_kv, total_len, D]` on current stream."""
         out_dtype = out_k_l.dtype
         sink_len = int(sink_k_l.shape[1])
-        head_dim = int(sink_k_l.shape[2])
 
         if cos_table is not None and sin_table is not None:
             cs_s = cos_table[:sink_len].float().unsqueeze(0)
