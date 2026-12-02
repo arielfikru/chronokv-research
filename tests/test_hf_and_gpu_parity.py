@@ -54,13 +54,14 @@ def test_real_hf_llama_config_end_to_end_cpu() -> None:
     assert len(book.pages) == 2
 
     system.update_page(book, page_idx=0, new_page_token_ids=encode_text("Document alpha sets timeout to 99 seconds.", tok))
-    out = system.decode_with_query_fused_bridge(
+    pred, meta = system.query_book(
         book,
-        selected_page_ids=[0, 1],
-        query_text="What is the timeout?",
+        "What is the timeout?",
+        explicit_page_indices=[0, 1],
         max_new_tokens=4,
     )
-    assert isinstance(out["prediction"], str)
+    assert isinstance(pred, str)
+    assert "e2e_ttft_ms" in meta or len(meta) > 0
 
 
 @pytest.mark.gpu
@@ -120,6 +121,6 @@ def test_gpu_flex_attention_matches_sdpa() -> None:
     book_sdpa = sys_sdpa.encode_book(pages, stage_on_cpu=False)
     book_flex = sys_flex.encode_book(pages, stage_on_cpu=False)
 
-    out_sdpa = sys_sdpa.decode_with_query_fused_bridge(book_sdpa, [0, 1], "Which port is Beta on?", max_new_tokens=4)
-    out_flex = sys_flex.decode_with_query_fused_bridge(book_flex, [0, 1], "Which port is Beta on?", max_new_tokens=4)
-    assert out_flex["prediction"] == out_sdpa["prediction"]
+    pred_sdpa, _ = sys_sdpa.query_book(book_sdpa, "Which port is Beta on?", explicit_page_indices=[0, 1], max_new_tokens=4)
+    pred_flex, _ = sys_flex.query_book(book_flex, "Which port is Beta on?", explicit_page_indices=[0, 1], max_new_tokens=4)
+    assert pred_flex == pred_sdpa
