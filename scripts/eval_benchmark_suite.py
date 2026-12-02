@@ -884,7 +884,7 @@ def _prefill_suffix_with_prefix_cache(
         _get_rotary_cos_sin,
         _sparse_causal_attention,
     )
-    from chronokv.mock_models import resolve_decoder_layers, rotate_half
+    from chronokv.utils import resolve_decoder_layers, rotate_half
 
     device = suf_t.device
     s_len = int(suf_t.shape[1])

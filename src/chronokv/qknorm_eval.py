@@ -22,7 +22,7 @@ from .bridge_kv import (
     apply_query_guided_bridge_kv,
 )
 from .kernels.triton_kivi_rope import assemble_bf16_pages, eager_assemble_bitpacked_pages
-from .mock_models import encode_text, pad_or_trim, rotate_half
+from .utils import encode_text, pad_or_trim, rotate_half
 from .quant_store import (
     BF16KVPage,
     BitPackedKVPage,

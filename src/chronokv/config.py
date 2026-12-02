@@ -21,7 +21,7 @@ TWO_BY_TWO_QKNORM_GRID: dict[str, BackboneSpec] = {
     "qwen3_1.7b": BackboneSpec(
         key="qwen3_1.7b",
         model_id="Qwen/Qwen3-1.7B",
-        fallback_mirrors=("Qwen/Qwen3-1.7B",),
+        fallback_mirrors=(),
         prompt_family="qwen3-chatml",
         has_qk_norm=True,
         scale_tier="small",
@@ -29,7 +29,7 @@ TWO_BY_TWO_QKNORM_GRID: dict[str, BackboneSpec] = {
     "qwen3_8b": BackboneSpec(
         key="qwen3_8b",
         model_id="Qwen/Qwen3-8B",
-        fallback_mirrors=("Qwen/Qwen3-8B",),
+        fallback_mirrors=(),
         prompt_family="qwen3-chatml",
         has_qk_norm=True,
         scale_tier="large",
@@ -37,10 +37,7 @@ TWO_BY_TWO_QKNORM_GRID: dict[str, BackboneSpec] = {
     "llama32_3b": BackboneSpec(
         key="llama32_3b",
         model_id="unsloth/Llama-3.2-3B-Instruct",
-        fallback_mirrors=(
-            "unsloth/Llama-3.2-3B-Instruct",
-            "meta-llama/Llama-3.2-3B-Instruct",
-        ),
+        fallback_mirrors=("meta-llama/Llama-3.2-3B-Instruct",),
         prompt_family="llama-3.1-instruct",
         has_qk_norm=False,
         scale_tier="small",
@@ -49,7 +46,6 @@ TWO_BY_TWO_QKNORM_GRID: dict[str, BackboneSpec] = {
         key="llama31_8b",
         model_id="unsloth/Meta-Llama-3.1-8B-Instruct",
         fallback_mirrors=(
-            "unsloth/Meta-Llama-3.1-8B-Instruct",
             "meta-llama/Llama-3.1-8B-Instruct",
             "NousResearch/Meta-Llama-3.1-8B-Instruct",
         ),

@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+import sys
 
-from eval_benchmark_suite import run_backbone
+SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from eval_benchmark_suite import run_backbone  # noqa: E402
 
 
 def test_benchmark_suite_full_mock_and_resume(tmp_path: Path) -> None:

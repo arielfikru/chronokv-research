@@ -32,7 +32,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .kernels.triton_kivi_rope import AsyncLayerPipelinedUnpacker, reset_compiled_unpack_cache
-from .mock_models import resolve_decoder_layers, rotate_half
+from .utils import resolve_decoder_layers, rotate_half
 from .quant_store import BF16KVPage, BitPackedKVPage
 
 

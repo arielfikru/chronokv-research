@@ -19,7 +19,7 @@ from .bridge_kv import (
     _sync_cuda,
     apply_query_guided_bridge_kv,
 )
-from .mock_models import resolve_decoder_layers, rotate_half
+from .utils import resolve_decoder_layers, rotate_half
 
 
 @torch.no_grad()

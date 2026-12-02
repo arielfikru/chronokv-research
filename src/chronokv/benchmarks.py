@@ -5,7 +5,7 @@ from __future__ import annotations
 import random
 from typing import Any
 
-from .mock_models import encode_text, pad_or_trim
+from .utils import encode_text, pad_or_trim
 
 RULER_WORDS: tuple[str, ...] = (
     "cobalt", "falcon", "granite", "harbor", "indigo", "jasper", "kestrel", "lantern",

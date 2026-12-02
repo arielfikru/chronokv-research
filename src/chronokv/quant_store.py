@@ -9,7 +9,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .mock_models import encode_text, resolve_decoder_layers
+from .utils import encode_text, resolve_decoder_layers
 
 
 @dataclass(frozen=True)

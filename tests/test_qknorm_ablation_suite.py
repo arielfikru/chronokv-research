@@ -5,9 +5,14 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+import sys
 
-from chronokv.qknorm_eval import compute_2x2_factorial_interaction
-from eval_qknorm_ablation import run_cell
+SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from chronokv.qknorm_eval import compute_2x2_factorial_interaction  # noqa: E402
+from eval_qknorm_ablation import run_cell  # noqa: E402
 
 
 def test_qknorm_2x2_full_grid_mock_and_resume(tmp_path: Path) -> None:

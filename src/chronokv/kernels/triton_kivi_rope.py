@@ -17,7 +17,7 @@ from typing import Any
 
 import torch
 
-from ..mock_models import rotate_half
+from ..utils import rotate_half
 from ..quant_store import BF16KVPage, BitPackedKVLayerView, BitPackedKVPage, unpack_quant_codes
 
 try:

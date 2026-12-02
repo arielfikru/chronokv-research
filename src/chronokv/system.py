@@ -20,7 +20,7 @@ from .bridge_kv import (
 )
 from .config import BackboneSpec, ChronoKVConfig
 from .kernels.triton_kivi_rope import AsyncLayerPipelinedUnpacker, assemble_bf16_pages
-from .mock_models import encode_text, resolve_decoder_layers
+from .utils import encode_text, resolve_decoder_layers
 from .quant_store import (
     BF16KVPage,
     BitPackedKVPage,
@@ -95,7 +95,8 @@ def load_frozen_backbone_from_spec(
         else (torch.float16 if dev.type == "cuda" else torch.float32)
     )
     last_err: Exception | None = None
-    for model_id in spec.fallback_mirrors:
+    candidates = tuple(dict.fromkeys((spec.model_id, *spec.fallback_mirrors)))
+    for model_id in candidates:
         try:
             tok = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
             if tok.pad_token is None and tok.eos_token is not None:

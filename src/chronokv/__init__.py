@@ -23,9 +23,8 @@ from .kernels import (
     triton_unpack_dequant_rope_layer,
     triton_unpack_dequant_rope_page,
 )
-from .mock_models import (
-    MockTokenizer,
-    TinyMockCausalLM,
+from .mock_models import MockTokenizer, TinyMockCausalLM
+from .utils import (
     encode_text,
     get_git_provenance,
     pad_or_trim,
