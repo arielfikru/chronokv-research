@@ -1,105 +1,114 @@
 # ChronoKV
 
-**Single-Pass Query-Fused Cross-Block Bridging over Sub-Byte Pre-RoPE KV Memory**
+Position-independent Pre-RoPE KV caching for frozen LLMs, combining layer-major `4K2V` bit-packed pinned storage (per-channel INT4 keys, per-token INT2 values) with single-pass query-fused cross-page bridging via `FlexAttention`.
 
-ChronoKV is a training-free position-independent Pre-RoPE KV caching system for frozen LLMs that combines (1) **Zero-Layer-0 Hybrid Neural-Lexical `Bridge-KV`**—eliminating dense Layer-0 memory recomputation and fusing selective cross-page bridging with query prefill in a single weight-read pass via zero-recompile `FlexAttention` `BlockMask`s—and (2) **Zero-Copy Layer-Major `4K2V` Pinned Storage**, extending per-channel INT4 $\mathbf{K}_{\text{pre}}$ / per-token INT2 $\mathbf{V}$ quantization to Pre-RoPE pages ($4.49\times$ pinned host-RAM compression). Evaluated on NVIDIA L4 across four frozen models (`Qwen3-1.7B`, `Llama-3.2-3B`, `Llama-3.1-8B`, `Qwen3-8B`), ChronoKV achieves $7.82\times\text{--}11.57\times$ E2E TTFT speedup over full prefill at 8K context (up to $8.18\times\text{--}12.02\times$ with whole-page non-pipelined assembly), $1.20\times\text{--}1.38\times$ speedup over 6-stage pipelined BF16 `CacheBlend`, and $6.29\times\text{--}9.46\times$ faster $O(1)$ mid-context updates over rectangular-causal prefix caching.
+## What It Does
 
----
+Standard prefix caching breaks when a document in the middle of a multi-document prompt changes or reorders. Full KV recomputation avoids staleness but scales linearly with context length. ChronoKV stores each 256-token page independently in Pre-RoPE `4K2V` format (~4.49x smaller than BF16 in host RAM), unpacks and applies target-position RoPE on the fly, and selectively recomputes a small subset of cross-page bridge tokens (5%–15%) fused with query prefill in a single forward pass.
 
-## Key Results (NVIDIA L4, Frozen Backbones)
+## Quickstart
 
-All numbers below match the raw evaluation logs in [`evals/`](evals/) and can be checked with `python3 scripts/verify_results.py`.
+```bash
+pip install -e ".[dev]"
+pytest -q tests/
+```
 
-### 1. Cold-Pool 256-Page E2E TTFT Scaling ($k = 4 \to 32$, p50 ms)
+Minimal Python usage (CPU mock or any HuggingFace CausalLM):
 
-From [`evals/longbench_and_serving/benchmark_master_summary.json`](evals/longbench_and_serving/benchmark_master_summary.json) (10 repeats/point, randomized group order, distinct cold subset per arm, 6-stage loading-recomputation pipelined `CB-BF16-Pipe`):
+```python
+import torch
+from chronokv import (
+    BGE4SpanRouter,
+    ChronoKVConfig,
+    ChronoKVSystem,
+    MockTokenizer,
+    TinyMockCausalLM,
+    encode_text,
+)
 
-| Model | $k$ (Tokens) | `4K2V` / `BF16` Asm | `Br-5%` (**NP** / Pipe) | `CB-BF16-5%` (Async / Pipe) | `Br-15%` (**NP** / Pipe) | `CB-BF16-15%` (Async / Pipe) | `Raw-Text` | `Br5` Pipe vs. `CBP5` (Upstr. / Stand.) | `Br5` / `Br15` vs. Raw |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `Qwen3-1.7B` | 16 (4K) | 9.2 / 37.8 ms | **71.9** / 72.9 | 95.7 / 76.1 | **86.5** / 88.5 | 114.3 / 103.6 | 366.1 ms | 1.04× / 0.93× | 5.02× / 4.13× |
-| `Qwen3-1.7B` | 32 (8K) | 17.8 / 74.7 ms | **106.2** / 111.3 | 176.6 / 152.1 | **175.7** / 179.4 | 245.1 / 219.2 | 869.5 ms | **1.37×** / **1.27×** | **7.82×** / **4.85×** |
-| `Llama-3.1-8B` | 16 (4K) | 10.6 / 43.5 ms | **145.2** / 149.9 | 204.4 / 189.2 | **276.8** / 289.6 | 334.4 / 322.7 | 1,471.7 ms | 1.26× / 1.19× | 9.82× / 5.08× |
-| `Llama-3.1-8B` | 32 (8K) | 20.3 / 85.7 ms | **252.3** / 267.5 | 385.9 / 361.2 | **497.7** / 503.2 | 618.3 / 601.4 | 2,984.2 ms | **1.35×** / **1.31×** | **11.16×** / **5.93×** |
-| `Qwen3-8B` | 16 (4K) | 11.8 / 49.1 ms | **152.3** / 155.7 | 217.1 / 199.9 | **286.8** / 299.9 | 350.4 / 338.6 | 1,557.5 ms | 1.28× / 1.09× | 10.00× / 5.19× |
-| `Qwen3-8B` | 32 (8K) | 22.8 / 96.8 ms | **270.0** / 280.6 | 420.7 / 387.5 | **511.0** / 515.7 | 657.9 / 632.0 | 3,246.5 ms | **1.38×** / **1.26×** | **11.57×** / **6.29×** |
+llm = TinyMockCausalLM(num_layers=4, d_llm=128, num_heads=4, num_kv_heads=2)
+tok = MockTokenizer()
+router = BGE4SpanRouter(is_mock=True)
+cfg = ChronoKVConfig(
+    page_size=64,
+    bridge_ratio=0.15,
+    use_triton_kernel=False,
+    use_flex_attention=False,
+    pin_host_memory=False,
+)
 
-- **Whole-Page `Br-NP` vs. 3-Stage `Br-Pipe`:** Because zero-copy `4K2V` assembly at $k=32$ takes only `17.8–22.8 ms` (matching our kernel microbenchmark's `18.1–23.1 ms`), whole-page non-pipelined `Br-NP` consistently outperforms 3-stage `Br-Pipe` (`0.0%` net H2D hidden), reaching **`1.43×–1.44×`** over `CB-BF16-Pipe-5%` and **`8.18×–12.02×`** over `Raw-Text`.
-- **Zero-Recompile `FlexAttention`:** `1.26×–1.33×` faster than 4D boolean SDPA at $k=32$ with `100%` first-token match and `0` Dynamo frame recompiles across fixed and variable query lengths.
+system = ChronoKVSystem(llm, tok, router, cfg, device=torch.device("cpu"))
+pages = [
+    encode_text("Doc A: server port is 8080.", tok),
+    encode_text("Doc B: backup region is us-west.", tok),
+]
+book = system.encode_book(pages)
 
-### 2. Real 4K–8K LongBench Multi-Doc QA ($N = 150$/model)
+# In-place O(1) page update without touching other pages
+system.update_page(book, page_idx=0, new_page_token_ids=encode_text("Doc A: server port is 9090.", tok))
+```
 
-| Arm (`15%` unless noted) | `Qwen3-1.7B` F1 (p50 ms) | `Llama-3.1-8B` F1 (p50 ms) | `Qwen3-8B` F1 (p50 ms) |
-| :--- | :---: | :---: | :---: |
-| `Static 4K2V` ($M=0$) | 0.1777 (77.5 ms) | 0.3904 (134.7 ms) | 0.2359 (144.4 ms) |
-| `EPIC-15%` (Boundary) | 0.2308 (177.7 ms) | 0.4151 (491.9 ms) | 0.3169 (518.7 ms) |
-| `Query-Only 15%` | 0.2227 (192.3 ms) | **0.4256** (499.1 ms) | 0.3225 (527.0 ms) |
-| **`Bridge-Dual 15%`** | 0.2164 (194.0 ms) | **0.4246** (506.7 ms) | **0.3296** (531.4 ms) |
-| `CB-BF16-Pipe 15%` | **0.2374** (235.7 ms) | 0.4175 (597.2 ms) | 0.2993 (630.5 ms) |
-| `Raw-Text` (Full Prefill) | 0.3086 (903.8 ms) | 0.4779 (2,992.9 ms) | 0.4736 (3,177.6 ms) |
+## Benchmarks (NVIDIA L4, Frozen Backbones)
 
-- On `Qwen3-8B`, `Bridge-Dual-15%` ranks #1 among all 11 KV-reuse arms ($p_{\text{Holm}}=0.0040$ vs. Static) at `1.19×` lower latency than `CB-BF16-Pipe-15%`, though recovering `69.6%` of `Raw-Text` (`-14.4 pp` gap) compared to `88.8%` on `Llama-3.1-8B`. Pairwise margins vs. `EPIC-15%` and `CB-BF16-Pipe-15%` do not reach Holm significance at $N=150$ ($p_{\text{Holm}}=1.0$).
+All numbers are summarized directly from [`evals/`](evals/) via `python3 scripts/summarize_evals.py`.
 
-### 3. Systems: $O(1)$ Updates, Batched Serving & 2×2 QK-Norm Kernels
+### 1. 8K Cold-Pool TTFT Scaling ($k=32$ pages, p50 ms)
 
-| Model | $O(1)$ Update vs. Prefix Cache ($k=32$) | Hit / Stale Halluc. | $B=8$ ($k=32$) `Br5` vs. `CBP5` / `Raw` | 128 GiB RAM (`4K2V` vs. `BF16`) | Unpack+RoPE p50 (`compile` vs. Triton) |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| `Qwen3-1.7B` | **73.6** vs. 462.8 ms (**6.29×**) | 0.40 / **0.00** | **2.50** vs. 2.32 / 0.84 req/s | **656** vs. 146 docs | **6.30 ms** vs. 7.51 ms |
-| `Llama-3.1-8B` | **165.1** vs. 1,562.0 ms (**9.46×**) | **1.00** / **0.00** | **1.03** vs. 0.93 / 0.27 req/s | **574** vs. 128 docs | **7.11 ms** vs. 8.55 ms |
-| `Qwen3-8B` | **179.4** vs. 1,696.9 ms (**9.46×**) | **0.80** / **0.00** | **0.96** vs. 0.87 / 0.25 req/s | **510** vs. 113 docs | **8.20 ms** vs. 9.24 ms |
+| Model | `Br-5%` (NP / Pipe) | `CB-4K2V-5%` (iso-mem) | `CB-BF16-Pipe-5%` | `Raw-Text` (HF eager) | `Br5` vs `CB-4K2V` | `Br5` vs `CB-BF16` | `Br5` vs `Raw` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `Qwen3-1.7B` | 106.2 / 111.3 | 120.2 | 152.1 | 869.5 | 1.08x | 1.37x | 7.82x |
+| `Llama-3.1-8B` | 252.3 / 267.5 | 319.4 | 361.2 | 2,984.2 | 1.19x | 1.35x | 11.16x |
+| `Qwen3-8B` | 270.0 / 280.6 | 346.7 | 387.5 | 3,246.5 | 1.24x | 1.38x | 11.57x |
 
-### Empirical Tradeoffs & Limitations
-- **In-Place BF16 `torch.compile` vs. Triton:** Per-$k$-warmed in-place BF16 `torch.compile` (`6.30–8.20 ms`) outperforms our FP32-register Triton kernel (`7.51–9.24 ms`, `0.83×–0.89×`) by `11%–17%` and is the recommended default when BF16 RoPE and warmup are acceptable.
-- **Decode Amdahl Limit & VRAM Micro-Batch Cap:** Unpacking `4K2V` to BF16 VRAM leaves 16-token batched decode unaccelerated (`1.07×–1.11×` vs. `CB-BF16-Pipe` at $B=8, k=32$; `0.98×` at $k=16$ on `Qwen3-1.7B` due to in-timer `q_bge`), and 22 GiB L4 VRAM caps micro-batches (`max_mb = 2–4`), plateauing throughput from $B=4 \to 8$.
-- **Structural Stale-Hallucination Guarantee:** `0.00` stale hallucination on overwritten pages holds by construction of in-place page deletion; post-update recall at 5% budget is `0.80–1.00` on 8B models and `0.40` on `Qwen3-1.7B`.
-- **Multi-Hop Variable Tracking:** Under leak-free single-hop retrieval on Retrieve-then-Stitch `RULER vt` (16K/32K, 1K active window), `Bridge-15%` underperforms `EPIC-15%` and `Raw-Text` on 4-hop variable chains.
+*Notes:*
+- **Iso-memory comparison (`CB-4K2V`):** Comparing `Bridge-KV` against our 4K2V CacheBlend implementation removes the 4.49x BF16 PCIe transfer advantage and yields **1.08x–1.24x** at 5% budget (**1.04x–1.13x** at 15%).
+- **Small context ($k=4$):** ChronoKV is at parity or slower (`0.81x–0.96x`) once BGE query encoding is included.
+- **Baselines:** `Raw-Text`, `CacheBlend`, and `EPIC` are local PyTorch implementations (no vLLM/SGLang continuous batching).
 
----
+### 2. LongBench Multi-Doc QA (4K–8K, $N=150$/model, Token F1)
 
-## Repository Structure
+| Model | `Static 4K2V` | `EPIC-15%` | `Query-Only 15%` | `Bridge-Dual 15%` | `CB-BF16-Pipe 15%` | `Raw-Text` | Raw Recovery |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `Qwen3-1.7B` | 0.1777 | 0.2308 | 0.2227 | 0.2164 | **0.2374** | 0.3086 | 70.1% |
+| `Llama-3.1-8B` | 0.3904 | 0.4151 | **0.4256** | 0.4246 | 0.4175 | 0.4779 | 88.8% |
+| `Qwen3-8B` | 0.2359 | 0.3169 | 0.3225 | **0.3296** | 0.2993 | 0.4736 | 69.6% |
+
+Pairwise F1 differences between `Bridge-Dual-15%`, `EPIC-15%`, `Query-Only-15%`, and `CB-BF16-Pipe-15%` are not statistically significant after Holm correction at $N=150$ ($p_{\text{Holm}}=1.0$).
+
+### 3. Kernel & Serving Tradeoffs (L4, 22 GiB)
+
+- **`torch.compile` vs Triton:** Per-$k$-warmed in-place BF16 `torch.compile` unpack+RoPE (`6.30–8.20 ms` at $k=32$) is **11%–17% faster** than the custom FP32-register Triton kernel (`7.51–9.24 ms`).
+- **Decode & VRAM limits:** Unpacking to BF16 leaves decode unaccelerated (`1.07x–1.11x` batched throughput vs `CB-BF16-Pipe` at $B=8, k=32$), and 22 GiB VRAM caps micro-batches at `max_mb = 2–4`.
+- **Mid-context updates:** Mean speedup over linear suffix recomputation across positions `{0, 8, 16, 24, 31}` is `6.29x–9.46x` (up to `18.7x` at index 0, but `0.85x–0.88x` slower at the tail index 31). Post-update recall at 5% budget is `0.80–1.00` on 8B models and `0.40` on `Qwen3-1.7B`.
+- **Multi-hop tracking:** On Retrieve-then-Stitch RULER variable tracking (16K/32K), `Bridge-15%` trails `EPIC-15%` and `Raw-Text` on 4-hop chains.
+
+## Repository Layout
 
 ```text
 chronokv-research/
-├── src/chronokv/                  # Core library (Bridge-KV, 4K2V store, Triton/compile kernels, baselines)
-├── scripts/
-│   ├── eval_benchmark_suite.py    # Cold-pool scaling, LongBench 4K-8K, Paraphrase QA, O(1) update, serving
-│   ├── eval_qknorm_ablation.py    # 2x2 QK-Norm x Scale diagnostic, WikiText-2 PPL, kernel benchmarks
-│   ├── eval_multidoc_scaling.py   # High-power HotpotQA (N=300) & Retrieve-then-Stitch RULER 16K/32K
-│   ├── generate_figures.py        # Generates paper/figures/*.pdf directly from evals/ JSON logs
-│   └── verify_results.py          # Verifies paper/main.tex tables against evals/ JSON logs
-├── evals/
-│   ├── longbench_and_serving/     # NVIDIA L4 scaling, LongBench, Paraphrase, O(1) update, serving logs
-│   ├── qknorm_ablation/           # 4-model 2x2 QK-Norm x Scale, PPL, and kernel benchmark logs
-│   └── multidoc_scaling/          # HotpotQA N=300 & RULER 16K/32K logs
-├── paper/                         # arXiv preprint source (main.tex, references.bib, figures/, main.pdf)
-└── tests/                         # Deterministic CPU unit & mathematical parity tests
+├── src/chronokv/          # Core library (Bridge-KV, 4K2V store, Triton/compile kernels, baselines)
+├── scripts/               # Evaluation runners, figure generation, and eval JSON summarizer
+├── evals/                 # Raw NVIDIA L4 evaluation logs (JSON)
+├── paper/                 # Preprint LaTeX source and PDF
+└── tests/                 # CPU unit/parity tests and GPU-marked kernel tests
 ```
 
-See [`ARCHITECTURE.md`](ARCHITECTURE.md) for detailed technical specifications.
+See [`ARCHITECTURE.md`](ARCHITECTURE.md) for internal data layouts and mask semantics.
 
----
-
-## Quickstart & Reproducibility
+## Running Evaluations & Summaries
 
 ```bash
-# Install in editable mode with dev dependencies
-pip install -e ".[dev]"
+# Summarize logged L4 metrics from evals/
+python3 scripts/summarize_evals.py
 
-# Run deterministic CPU unit & mathematical parity tests (no GPU required)
-pytest -q tests/
-
-# Verify all headline numbers in paper/main.tex against evals/ JSON logs
-python3 scripts/verify_results.py
-
-# Regenerate vector PDF figures from evals/ JSON logs
+# Regenerate PDF figures from evals/
 python3 scripts/generate_figures.py
 
-# Dry-run evaluation suites in CPU mock mode
+# Run CPU mock smoke tests of the evaluation suites
 python3 scripts/eval_benchmark_suite.py --mock --out-dir /tmp/chronokv_bench_mock
 python3 scripts/eval_qknorm_ablation.py --mock --out-dir /tmp/chronokv_qknorm_mock
 python3 scripts/eval_multidoc_scaling.py --mock --out-dir /tmp/chronokv_multidoc_mock
 ```
-
----
 
 ## Citation
 
@@ -114,4 +123,4 @@ python3 scripts/eval_multidoc_scaling.py --mock --out-dir /tmp/chronokv_multidoc
 
 ## License
 
-MIT License — Copyright (c) 2026 Ariel Fikru. See [`LICENSE`](LICENSE).
+MIT License — see [`LICENSE`](LICENSE).
